@@ -3,23 +3,59 @@ import platform
 import subprocess
 import webbrowser
 
-def open_item(item: dict):
-    """Открытие элемента в зависимости от его типа"""
+
+def open_item(item: dict) -> tuple[bool, str]:
+    """Открывает элемент. Возвращает (успех, сообщение об ошибке)."""
     t = item.get("type")
     target = item.get("target")
 
-    if t == "url":
-        webbrowser.open(target)
-    elif t in ("file", "folder", "app"):
-        _open_local(target)
-    # note и subfolder обрабатываются в самом GUI
+    if not target:
+        return False, "Не указан путь"
 
-def _open_local(path: str):
-    """Открытие файла/папки с помощью системы"""
-    system = platform.system()
-    if system == "Windows":
-        os.startfile(path)
-    elif system == "Darwin":  # macOS
-        subprocess.run(["open", path], check=False)
-    else:  # Linux
-        subprocess.run(["xdg-open", path], check=False)
+    if t == "url":
+        if "://" not in target:
+            target = "https://" + target
+        try:
+            webbrowser.open(target)
+            return True, ""
+        except Exception as ex:
+            return False, str(ex)
+
+    if t in ("file", "folder", "app"):
+        return _open_local(target)
+
+    return False, "Этот тип нельзя открыть"
+
+
+def _open_local(path: str) -> tuple[bool, str]:
+    if not os.path.exists(path):
+        return False, f"Не найдено на диске: {path}"
+    try:
+        system = platform.system()
+        if system == "Windows":
+            os.startfile(path)
+        elif system == "Darwin":
+            subprocess.run(["open", path], check=False)
+        else:
+            subprocess.run(["xdg-open", path], check=False)
+        return True, ""
+    except Exception as ex:
+        return False, str(ex)
+
+
+def reveal_in_folder(path: str) -> tuple[bool, str]:
+    """Показывает файл в проводнике (с выделением, где это возможно)"""
+    if not path or not os.path.exists(path):
+        return False, f"Не найдено на диске: {path}"
+    try:
+        system = platform.system()
+        if system == "Windows":
+            subprocess.run(["explorer", "/select,", os.path.normpath(path)], check=False)
+        elif system == "Darwin":
+            subprocess.run(["open", "-R", path], check=False)
+        else:
+            folder = path if os.path.isdir(path) else os.path.dirname(path)
+            subprocess.run(["xdg-open", folder], check=False)
+        return True, ""
+    except Exception as ex:
+        return False, str(ex)
