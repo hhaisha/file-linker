@@ -1,33 +1,41 @@
-"""Настройки программы (settings.json рядом с data.json)"""
-
+"""Настройки программы (settings.json рядом с data.json)."""
 import json
-import os
+import math
 from pathlib import Path
 
-SETTINGS_FILE = Path(__file__).resolve().parent.parent / "settings.json"
+from core.data import atomic_write
 
+SETTINGS_FILE = Path(__file__).resolve().parent.parent / "settings.json"
+MIN_FONT, BASE_FONT, MAX_FONT = 9, 13, 32
 DEFAULTS = {
-    "theme": "system",       # system | light | dark
-    "sort_tree": "default",  # сортировка дерева папок: default | name_asc | name_desc
-    "sort_items": "default", # сортировка содержимого: default | name_asc | name_desc | type
-    "sidebar_width": 290,    # ширина левой панели (px), меняется перетаскиванием границы
+    "theme": "system", "sort_tree": "default", "sort_items": "default",
+    "sidebar_width": 290, "recent": [], "font_scale": 1.0, "ui_scale": 1.0, "font_size": BASE_FONT,
+    "confirm_delete": True, "startup": "home", "recent_limit": 8,
 }
 
 
+def bounded(value, lo, hi, fallback):
+    if type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value)):
+        return fallback
+    return max(lo, min(value, hi))
+
+
 def load_settings() -> dict:
-    settings = dict(DEFAULTS)
+    settings = {**DEFAULTS, "recent": []}
     try:
-        with SETTINGS_FILE.open("r", encoding="utf-8") as f:
-            loaded = json.load(f)
+        loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             settings.update({k: v for k, v in loaded.items() if k in DEFAULTS})
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         pass
+    recent = settings["recent"]
+    settings["recent"] = [x for x in recent if isinstance(x, str)][:8] if isinstance(recent, list) else []
+    if settings["theme"] not in ("light", "dark", "system"):
+        settings["theme"] = "system"
+    settings["sidebar_width"] = int(bounded(settings["sidebar_width"], 200, 700, 290))
+    settings["font_size"] = int(bounded(settings["font_size"], MIN_FONT, MAX_FONT, BASE_FONT))
     return settings
 
 
 def save_settings(settings: dict) -> None:
-    tmp = SETTINGS_FILE.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        json.dump(settings, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, SETTINGS_FILE)
+    atomic_write(SETTINGS_FILE, json.dumps(settings, ensure_ascii=False, indent=2).encode("utf-8"))

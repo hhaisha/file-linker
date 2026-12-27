@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -10,7 +11,6 @@ from pathlib import Path
 # Файлы данных лежат в корне проекта, а не там, откуда запустили программу
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_FILE = BASE_DIR / "data.json"
-BACKUP_FILE = BASE_DIR / "data.json.bak"
 CURRENT_VERSION = 2
 
 
@@ -32,21 +32,30 @@ def is_folder(node: dict) -> bool:
 
 def _normalize(data: dict) -> dict:
     """Чинит структуру и делает id глобально уникальными (миграция со старых item_001)"""
-    if not isinstance(data, dict):
-        return default_data()
-    data.setdefault("collections", [])
+    if not isinstance(data, dict) or not isinstance(data.get("collections"), list):
+        raise ValueError("Нет списка папок")
+    if data.get("version", 1) not in (1, CURRENT_VERSION):
+        raise CatalogError("Версия каталога не поддерживается. Данные не изменены.")
     seen = set()
 
-    def walk(items):
+    def walk(items, root=False):
+        if not isinstance(items, list):
+            raise ValueError("Ожидался список элементов")
         for it in items:
-            if it.get("id") is None or it["id"] in seen or str(it["id"]).startswith("item_"):
+            if not isinstance(it, dict) or not isinstance(it.get("name"), str):
+                raise ValueError("Повреждено название элемента")
+            if root and it.get("type") not in (None, "subfolder"):
+                raise ValueError("На верхнем уровне должны быть папки")
+            if any(not isinstance(it.get(k, ""), str) for k in ("body", "target") if it.get(k) is not None):
+                raise ValueError("Повреждены данные элемента")
+            if not isinstance(it.get("id"), str) or not it["id"] or it["id"] in seen or str(it["id"]).startswith("item_"):
                 it["id"] = new_id()
             seen.add(it["id"])
             if it.get("type") in (None, "subfolder"):
                 it.setdefault("items", [])
                 walk(it["items"])
 
-    walk(data["collections"])
+    walk(data["collections"], root=True)
     data["version"] = CURRENT_VERSION
     return data
 
@@ -56,29 +65,64 @@ def _read(path: Path) -> dict:
         return _normalize(json.load(f))
 
 
-def load_data(path: Path = DATA_FILE) -> dict:
-    """Загрузка данных. Если основной файл битый — берется бэкап"""
-    if not path.exists():
-        return default_data()
+class CatalogError(Exception):
+    """Нет достоверной версии каталога, с которой можно продолжать работу."""
+
+
+def _backup(path: Path) -> Path:
+    return path.with_name(path.name + ".bak")
+
+
+def read_catalog(path: Path | None = None) -> tuple[dict, bool]:
+    """Возвращает каталог и признак применения резервной копии."""
+    path = DATA_FILE if path is None else Path(path)
+    backup = _backup(path)
+    if not path.exists() and not backup.exists():
+        return default_data(), False
+    for candidate in (path, backup):
+        try:
+            return _read(candidate), candidate == backup
+        except (ValueError, OSError, RecursionError):
+            continue
+    raise CatalogError("Не удалось прочитать каталог и его резервную копию. "
+                       "Данные не изменены. Проверьте файлы в папке проекта.")
+
+
+def load_data(path: Path | None = None) -> dict:
+    return read_catalog(path)[0]
+
+
+def atomic_write(path: Path, payload: bytes) -> None:
+    """Уникальное имя исключает перезапись чужого или оставшегося .tmp."""
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     try:
-        return _read(path)
-    except (json.JSONDecodeError, OSError):
-        if BACKUP_FILE.exists():
-            try:
-                return _read(BACKUP_FILE)
-            except (json.JSONDecodeError, OSError):
-                pass
-        return default_data()
+        with temp:
+            temp.write(payload)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 
-def save_data(data: dict, path: Path = DATA_FILE) -> None:
-    """Атомарная запись через временный файл + бэкап"""
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+def save_data(data: dict, path: Path | None = None) -> None:
+    path = DATA_FILE if path is None else Path(path)
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
     if path.exists():
-        BACKUP_FILE.write_bytes(path.read_bytes())
-    os.replace(tmp, path)
+        try:
+            previous = path.read_bytes()
+            _normalize(json.loads(previous.decode("utf-8")))
+        except (ValueError, RecursionError):
+            # После восстановления не заменяем рабочую копию испорченным JSON.
+            if not _backup(path).exists():
+                raise CatalogError("Каталог повреждён. Запись отменена.")
+            try:
+                _read(_backup(path))
+            except (ValueError, RecursionError) as err:
+                raise CatalogError("Резервная копия повреждена. Запись отменена.") from err
+        else:
+            atomic_write(_backup(path), previous)
+    atomic_write(path, payload)
 
 
 # ---------------------------------------------------------------- создание
@@ -326,3 +370,84 @@ def reorder(data: dict, node: dict, where: str) -> bool:
         return False
     lst.insert(j, lst.pop(i))
     return True
+
+
+def dashboard_stats(data: dict):
+    """Сводка для главной: (счётчики, [(корневая папка, число элементов)], [(битая ссылка, папка)])"""
+    stats = {"folders": 0, "file": 0, "url": 0, "note": 0, "local": 0, "broken": 0}
+    roots, broken = [], []
+
+    def walk(items, parent):
+        n = 0
+        for it in items:
+            if is_folder(it):
+                stats["folders"] += 1
+                n += walk(it["items"], it)
+            else:
+                n += 1
+                kind = {"file": "file", "url": "url", "note": "note", "folder": "local"}.get(it.get("type"))
+                if kind:
+                    stats[kind] += 1
+                if is_broken(it):
+                    stats["broken"] += 1
+                    broken.append((it, parent))
+        return n
+
+    for c in data["collections"]:
+        stats["folders"] += 1
+        roots.append((c, walk(c["items"], c)))
+    return stats, roots, broken
+
+
+def iter_nodes(data: dict):
+    """Все узлы дерева вместе с родителем: (узел, родитель | None для корневых)"""
+
+    def walk(items, parent):
+        for it in items:
+            yield it, parent
+            if it.get("items"):
+                yield from walk(it["items"], it)
+
+    yield from walk(data["collections"], None)
+
+
+def find_by_id(data: dict, node_id):
+    for n, p in iter_nodes(data):
+        if n.get("id") == node_id:
+            return n, p
+    return None, None
+
+
+class LastDeletion:
+    """Хранит один удалённый узел вместе с потомками до отмены или конца сеанса."""
+
+    def __init__(self):
+        self.node = None
+        self.parent_id = None
+        self.index = 0
+
+    def delete(self, data: dict, node: dict) -> bool:
+        path = find_path(data, node)
+        if not path:
+            return False
+        parent = path[-2] if len(path) > 1 else None
+        siblings = data["collections"] if parent is None else parent["items"]
+        index = next(i for i, item in enumerate(siblings) if item is node)
+        self.node = siblings.pop(index)
+        self.parent_id = parent["id"] if parent is not None else None
+        self.index = index
+        return True
+
+    def restore(self, data: dict) -> bool:
+        if self.node is None or find_by_id(data, self.node["id"])[0] is not None:
+            return False
+        if self.parent_id is None:
+            siblings = data["collections"]
+        else:
+            parent, _ = find_by_id(data, self.parent_id)
+            if parent is None or not is_folder(parent):
+                return False
+            siblings = parent["items"]
+        siblings.insert(self.index, self.node)
+        self.node = None
+        return True

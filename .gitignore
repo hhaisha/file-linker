@@ -5,3 +5,7 @@ __pycache__/
 data.json
 data.json.bak
 settings.json
+.pytest_cache/
+.coverage
+htmlcov/
+venv/

@@ -3,6 +3,8 @@ import platform
 import subprocess
 import webbrowser
 
+from core.inputs import web_address
+
 
 def open_item(item: dict) -> tuple[bool, str]:
     """Открывает элемент. Возвращает (успех, сообщение об ошибке)."""
@@ -13,10 +15,9 @@ def open_item(item: dict) -> tuple[bool, str]:
         return False, "Не указан путь"
 
     if t == "url":
-        if "://" not in target:
-            target = "https://" + target
         try:
-            webbrowser.open(target)
+            if not webbrowser.open(web_address(target)):
+                return False, "Не удалось запустить браузер"
             return True, ""
         except Exception as ex:
             return False, str(ex)
